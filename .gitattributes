@@ -1,0 +1,21 @@
+# Windows-Skripte brauchen CRLF
+*.cmd text eol=crlf
+*.sh  text eol=lf
+*.py  text eol=lf
+*.ino text eol=lf
+*.h   text eol=lf
+
+# Private Werte (IPs, OTA-Passwort, E-Mail) nur für GitHub neutralisieren –
+# lokal bleiben sie (Filter "sunton-privat", eingerichtet von tools/sunton-dev)
+*.ino  filter=sunton-privat
+*.h    filter=sunton-privat
+*.md   filter=sunton-privat
+*.yaml filter=sunton-privat
+*.yml  filter=sunton-privat
+*.py   filter=sunton-privat
+*.sh   filter=sunton-privat
+*.cmd  filter=sunton-privat
+*.csv  filter=sunton-privat
+*.txt  filter=sunton-privat
+# die Filter-Werkzeuge selbst nicht filtern
+tools/** -filter

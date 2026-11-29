@@ -1,0 +1,17 @@
+# Arduino / PlatformIO
+build/
+.pio/
+.vscode/
+*.bin
+*.elf
+*.map
+# Python
+__pycache__/
+*.pyc
+# OS
+.DS_Store
+Thumbs.db
+
+# private Werte – nur lokal (liegen in ~/.config/sunton-dev.private)
+privat.conf
+*.private

@@ -1,0 +1,48 @@
+# ============================================================
+# Home Assistant: Slideshow auf dem LG-Fernseher (DLNA)
+# ------------------------------------------------------------
+# WICHTIG: NICHT automatisch beim Einschalten des Fernsehers starten –
+# sonst drängt sich die Slideshow vor Netflix & Co.
+# Besser: Knopf auf dem Dashboard (oder am Display antippen).
+#
+# Das Display beendet den TV-Modus von selbst, wenn du am Fernseher
+# etwas anderes wählst oder ihn ausschaltest.
+#
+# Vorher einmal im Webinterface des Displays unter "📺 TV" den
+# Fernseher suchen und auswählen.
+#
+# Anpassen:
+#   192.168.1.185 = IP des Displays
+# ============================================================
+
+# ---- 1. in configuration.yaml einfügen (danach HA neu starten) ----
+rest_command:
+  slideshow_tv_start:
+    url: "http://192.168.1.185/tv/start"
+  slideshow_tv_stop:
+    url: "http://192.168.1.185/tv/stop"
+
+# ---- 2. Skripte (Einstellungen -> Skripte -> YAML) ----
+script:
+  slideshow_auf_tv:
+    alias: "Slideshow auf TV"
+    icon: mdi:television-play
+    sequence:
+      - action: rest_command.slideshow_tv_start
+  slideshow_tv_aus:
+    alias: "Slideshow vom TV nehmen"
+    icon: mdi:television-off
+    sequence:
+      - action: rest_command.slideshow_tv_stop
+
+# ---- 3. Dashboard-Karte (Dashboard bearbeiten -> Karte -> YAML) ----
+# type: horizontal-stack
+# cards:
+#   - type: button
+#     name: Slideshow auf TV
+#     icon: mdi:television-play
+#     tap_action: { action: perform-action, perform_action: script.slideshow_auf_tv }
+#   - type: button
+#     name: TV frei
+#     icon: mdi:television-off
+#     tap_action: { action: perform-action, perform_action: script.slideshow_tv_aus }

@@ -1,0 +1,451 @@
+#!/bin/bash
+# =============================================================================
+#  sunton-dev – Entwicklung und Freigabe (GitHub) für das
+#               Sunton ESP32-S3 7" Photobook (ESP32-8048S070)
+#  Funktioniert wie label-dev (T50 Manager) und nutzt DENSELBEN GitHub-Token
+#  (~/.config/label-dev.token) und denselben Buy-Me-a-Coffee-Namen.
+#
+#  Entwicklungsordner: ~/sunton-photobook/dev   (= Git-Repository, Quelle für alles)
+#     src/Sunton_Nonblocking_Photobook/   Arduino-Sketch
+#     src/PC-Tools/                       Bild-Tool, Bildserver, Home Assistant
+#     docs/bilder/                        Fotos -> Galerie im README (automatisch)
+#
+#  sunton-dev status                 Versionen: Entwicklung / GitHub
+#  sunton-dev setup                  einmalig: Befehl, Token, Entwicklungsordner, Git
+#  sunton-dev import <firmware.zip>  neue Firmware (z. B. ESP32_Slideshow_v2.1.0.zip) übernehmen
+#  sunton-dev release                Version auf GitHub freigeben (Upload + Release mit ZIP)
+#  sunton-dev neu                    altes GitHub-Repo KOMPLETT ersetzen (Dateien + Historie)
+#  sunton-dev docs                   README/Bilder aktualisieren (ohne neues Release)
+#  sunton-dev bilder                 Bilder-Ordner öffnen
+#  sunton-dev stats                  Aufrufe, Clones, Downloads (offizielle GitHub-Zahlen)
+#  sunton-dev token                  GitHub-Token ersetzen (z. B. nach Ablauf)
+#  sunton-dev privat                 private Werte bearbeiten (IPs, OTA-Passwort, E-Mail):
+#                                    lokal bleiben DEINE Werte, auf GitHub neutrale
+#                                    (Git-Filter, Liste in ~/.config/sunton-dev.private)
+# =============================================================================
+set -uo pipefail
+
+SLUG="jeng37/Sunton-ESP32-S3-8048s070-7-800-480-Photobook"
+BASE="$HOME/sunton-photobook"
+DEV="$BASE/dev"
+TOOLS="$DEV/tools"
+SKETCH="src/Sunton_Nonblocking_Photobook"
+INO="$DEV/$SKETCH/Sunton_Nonblocking_Photobook.ino"
+TOKEN_FILE="$HOME/.config/label-dev.token"      # gemeinsam mit label-dev
+LABEL_CONF="$HOME/.config/label-dev.conf"       # COFFEE=… von label-dev
+TRAFFIC_FILE="$HOME/.config/sunton-dev.traffic.json"
+PRIVATE_FILE="$HOME/.config/sunton-dev.private"   # LOKAL ==> ÖFFENTLICH, nur auf diesem Rechner
+FILTER="sunton-privat"
+REPO_DESCRIPTION="Sunton ESP32-S3 7\" (ESP32-8048S070) WiFi photo frame / Fotobuch – slideshow from server or SD, web UI, touch & zoom, 4K on the TV via DLNA (DE/EN/FR)"
+# GitHub erlaubt höchstens 20 Schlagwörter (Topics) – hier genau 20 (ersetzen alle bisherigen)
+REPO_TOPICS="esp32,esp32-s3,sunton,esp32-8048s070,arduino,photo-frame,digital-photo-frame,photobook,picture-frame,slideshow,dlna,4k,jpeg,tft-display,rgb-display,touchscreen,home-assistant,ota,webinterface,captive-portal"
+
+c_step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+c_ok()   { printf '\033[1;32m    ✔ %s\033[0m\n' "$*"; }
+c_warn() { printf '\033[1;33m    ! %s\033[0m\n' "$*"; }
+die()    { printf '\033[1;31mFEHLER: %s\033[0m\n' "$*"; exit 1; }
+yes_no() { local a; read -r -p "    $1 [j/N] " a; [[ "$a" =~ ^[jJyY]$ ]]; }
+
+[ "$(id -u)" = 0 ] && die "Bitte nicht mit sudo starten"
+
+# ---------------------------------------------------------------- Token (wie label-dev)
+token_ok() { GH_TOKEN="$1" gh api user -q .login >/dev/null 2>&1; }
+save_token() { mkdir -p "$(dirname "$TOKEN_FILE")"; umask 077; printf '%s\n' "$1" > "$TOKEN_FILE"; chmod 600 "$TOKEN_FILE"; }
+
+ensure_token() {
+  local t=""
+  [ -f "$TOKEN_FILE" ] && t=$(head -1 "$TOKEN_FILE" | tr -d '[:space:]')
+  if [ -n "$t" ] && token_ok "$t"; then export GH_TOKEN="$t"; return 0; fi
+  if [ -z "$t" ] && [ -z "${FORCE_PROMPT:-}" ]; then
+    local g; g=$(env -u GH_TOKEN gh auth token 2>/dev/null || true)
+    if [ -n "$g" ] && token_ok "$g"; then save_token "$g"; export GH_TOKEN="$g"; c_ok "GitHub-Token aus der gh-Anmeldung übernommen"; return 0; fi
+  elif [ -n "$t" ]; then
+    c_warn "Der gespeicherte GitHub-Token gilt nicht mehr (abgelaufen oder widerrufen)."
+  fi
+  [ -t 0 ] || die "Kein gültiger GitHub-Token – bitte sunton-dev im Terminal ausführen"
+  echo "    Neuen Token anlegen: https://github.com/settings/tokens"
+  echo "      • Classic: Scope 'repo'  (gilt für alle Repos – auch für label-dev)"
+  echo "      • oder Fine-grained: Zugriff auf ALLE Repos, 'Contents' + 'Administration' = Read and write"
+  while true; do
+    read -r -s -p "    Token einfügen (unsichtbar, leer = abbrechen): " t; echo
+    t=$(printf '%s' "$t" | tr -d '[:space:]')
+    [ -z "$t" ] && die "Abgebrochen"
+    if token_ok "$t"; then save_token "$t"; export GH_TOKEN="$t"; c_ok "Token gültig und gespeichert ($TOKEN_FILE)"; return 0; fi
+    c_warn "Dieser Token funktioniert nicht – bitte noch einmal."
+  done
+}
+
+ensure_repo_access() {  # darf der Token in DIESES Repo schreiben?
+  local push; push=$(gh api "repos/$SLUG" -q .permissions.push 2>/dev/null || echo "")
+  if [ "$push" != "true" ]; then
+    c_warn "Der Token darf nicht in $SLUG schreiben (Fine-grained-Token nur für das Etikettendrucker-Repo?)."
+    echo "    → Token um dieses Repo erweitern oder neuen anlegen, dann:  sunton-dev token"
+    die "Kein Schreibrecht auf $SLUG"
+  fi
+}
+
+gitc() {  # git mit Token, ohne ihn irgendwo zu speichern
+  git -C "$DEV" -c credential.helper= \
+      -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' "$@"
+}
+
+load_coffee() {
+  COFFEE=""
+  [ -f "$LABEL_CONF" ] && COFFEE=$(grep -oP "^COFFEE=\K.*" "$LABEL_CONF" | tr -d "'\"" | head -1)
+  export COFFEE="${COFFEE:-jeng37}"
+}
+
+fw_ver()  { [ -f "${1:-$INO}" ] && grep -oP '#define\s+FW_VERSION\s+"\K[^"]+' "${1:-$INO}" | head -1; }
+gh_ver()  { gh release list -R "$SLUG" --limit 100 --json tagName -q '.[].tagName' 2>/dev/null | grep -oP '^v\K[0-9.]+$' | sort -V | tail -1; }
+ver_le()  { [ "$1" = "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" ]; }   # $1 <= $2
+
+gen_docs() { load_coffee; python3 "$TOOLS/gen-docs.py" "$DEV" "$SLUG" || die "gen-docs.py fehlgeschlagen"; }
+
+# ---------------------------------------------------------------- Datenschutz
+setup_filter() {  # Git-Filter: lokal deine Werte, in Git/GitHub neutrale
+  [ -f "$PRIVATE_FILE" ] || die "$PRIVATE_FILE fehlt – erst: sunton-dev setup"
+  git -C "$DEV" config "filter.$FILTER.clean"  "python3 \"$TOOLS/privat-filter.py\" clean"
+  git -C "$DEV" config "filter.$FILTER.smudge" "python3 \"$TOOLS/privat-filter.py\" smudge"
+  git -C "$DEV" config "filter.$FILTER.required" true
+}
+
+filter_check() {  # jede Datei muss sich verlustfrei hin- und zurückwandeln lassen
+  local files; mapfile -t files < <(cd "$DEV" && git ls-files --cached --others --exclude-standard \
+      | grep -E '\.(ino|h|md|ya?ml|py|sh|cmd|csv|txt)$' | sed "s#^#$DEV/#")
+  python3 "$TOOLS/privat-filter.py" check "${files[@]}" && return 0
+  c_warn "Ein öffentlicher Ersatzwert kommt lokal schon vor – bitte in $PRIVATE_FILE anpassen (sunton-dev privat)"
+  return 1
+}
+
+privacy_check() {  # prüft, was WIRKLICH zu GitHub geht (Git-Index nach dem Filter)
+  local leak="" v hit
+  while IFS= read -r v; do
+    [ -z "$v" ] && continue
+    hit=$(git -C "$DEV" grep --cached -l -F -e "$v" 2>/dev/null | head -3)
+    [ -n "$hit" ] && leak+="      \"$v\" in: ${hit//$'\n'/, }"$'\n'
+  done < <(python3 "$TOOLS/privat-filter.py" leaks; echo "$HOME"; hostname)
+  if git -C "$DEV" grep --cached -qP '^String WIFI_(SSID|PASSWORD) = "[^"]+";' -- "$SKETCH" 2>/dev/null; then
+    leak+="      WLAN-Name/Passwort steht fest in der Firmware (DEFAULT_CONFIG)"$'\n'
+  fi
+  if [ -n "$leak" ]; then
+    git -C "$DEV" reset -q
+    c_warn "Persönliche Daten gefunden – es wird NICHTS veröffentlicht:"; printf '%s' "$leak"; return 1
+  fi
+}
+
+stage_all() {  # alles (neu) durch den Filter schicken
+  setup_filter
+  git -C "$DEV" add -A
+  git -C "$DEV" add --renormalize . 2>/dev/null || true
+}
+
+set_repo_meta() {
+  local n args=() tp; n=$(tr ',' '\n' <<< "$REPO_TOPICS" | wc -l)
+  [ "$n" -le 20 ] || die "Zu viele Schlagwörter ($n) – GitHub erlaubt höchstens 20"
+  for tp in ${REPO_TOPICS//,/ }; do args+=(-f "names[]=$tp"); done
+  gh repo edit "$SLUG" --description "$REPO_DESCRIPTION" >/dev/null 2>&1 \
+    && c_ok "Beschreibung gesetzt" || c_warn "Beschreibung nicht gesetzt (Token-Recht 'Administration'?)"
+  gh api -X PUT "repos/$SLUG/topics" "${args[@]}" >/dev/null 2>&1 \
+    && c_ok "$n von max. 20 Schlagwörtern gesetzt (alte ersetzt)" \
+    || c_warn "Schlagwörter nicht gesetzt (Token-Recht 'Administration'?)"
+  gh api -X PATCH "repos/$SLUG" -F has_sponsorships=true >/dev/null 2>&1 || true
+}
+
+remote_related() {  # 0 = lokale Historie baut auf GitHub auf, 1 = unabhängig (altes Repo)
+  gitc fetch -q origin main 2>/dev/null || return 0        # leeres Repo -> ok
+  git -C "$DEV" merge-base --is-ancestor origin/main HEAD 2>/dev/null
+}
+
+push_main() {  # normal, oder – wenn GitHub noch das alte Repo hat – nach Rückfrage komplett ersetzen
+  if remote_related; then
+    gitc push -q -u origin main || die "git push fehlgeschlagen (Token-Recht 'Contents: Read and write'?)"
+    return 0
+  fi
+  c_warn "Auf GitHub liegt noch das ALTE Repo (andere Historie)."
+  yes_no "Altes Repo komplett ersetzen? (alte Dateien + Commits werden gelöscht)" || die "Abgebrochen – nichts hochgeladen"
+  gitc push -q --force -u origin main || die "git push --force fehlgeschlagen"
+  c_ok "altes Repo ersetzt"
+}
+
+# =========================================================================== setup
+cmd_setup() {
+  c_step "Werkzeuge"
+  local need=()
+  for t in git gh python3 zip unzip; do command -v "$t" >/dev/null || need+=("$t"); done
+  if [ ${#need[@]} -gt 0 ]; then
+    c_warn "fehlt: ${need[*]}"; sudo apt-get -o DPkg::Lock::Timeout=900 install -y "${need[@]}" || die "apt fehlgeschlagen"
+  fi
+  c_ok "git, gh, python3, zip vorhanden"
+
+  c_step "Entwicklungsordner $DEV"
+  local here; here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+  if [ "$here" != "$DEV" ]; then
+    if [ -d "$DEV" ]; then
+      c_warn "$DEV gibt es schon."
+      if yes_no "Durch das neue Paket ersetzen? (alter Ordner → Papierkorb, Bilder in docs/bilder werden übernommen)"; then
+        [ -d "$DEV/docs/bilder" ] && cp -n "$DEV"/docs/bilder/* "$here/docs/bilder/" 2>/dev/null
+        gio trash "$DEV" 2>/dev/null || rm -rf "$DEV"
+      fi
+    fi
+    if [ ! -d "$DEV" ]; then
+      mkdir -p "$BASE"; cp -a "$here" "$DEV"; c_ok "Paket kopiert nach $DEV"
+    fi
+  else
+    c_ok "läuft bereits aus $DEV"
+  fi
+  chmod +x "$TOOLS/sunton-dev" "$TOOLS/gen-docs.py" "$DEV"/src/PC-Tools/*.py "$DEV"/src/PC-Tools/*.sh 2>/dev/null
+  mkdir -p "$DEV/docs/bilder" "$HOME/.local/bin" "$HOME/.config"
+  if [ -f "$DEV/privat.conf" ]; then
+    if [ -f "$PRIVATE_FILE" ]; then
+      c_ok "private Werte vorhanden: $PRIVATE_FILE (bleibt)"
+    else
+      install -m 600 "$DEV/privat.conf" "$PRIVATE_FILE"; c_ok "private Werte gespeichert: $PRIVATE_FILE (nur lokal)"
+    fi
+    rm -f "$DEV/privat.conf"
+  fi
+  [ -f "$PRIVATE_FILE" ] || { printf '# LOKAL ==> ÖFFENTLICH\n' > "$PRIVATE_FILE"; chmod 600 "$PRIVATE_FILE"; }
+  ln -sf "$TOOLS/sunton-dev" "$HOME/.local/bin/sunton-dev"
+  c_ok "Befehl 'sunton-dev' eingerichtet (neues Terminal öffnen, falls nicht gefunden)"
+
+  c_step "GitHub-Anmeldung (Token von label-dev)"
+  ensure_token
+  c_ok "angemeldet als $(gh api user -q .login)"
+  ensure_repo_access
+  c_ok "Schreibrecht auf $SLUG"
+
+  c_step "Git im Entwicklungsordner"
+  if [ ! -d "$DEV/.git" ]; then
+    git -C "$DEV" init -q -b main
+  fi
+  git -C "$DEV" remote get-url origin >/dev/null 2>&1 || git -C "$DEV" remote add origin "https://github.com/$SLUG.git"
+  git -C "$DEV" remote set-url origin "https://github.com/$SLUG.git"
+  local login name; login=$(gh api user -q .login); name=$(gh api user -q '.name // empty')
+  git -C "$DEV" config user.name "${name:-$login}"
+  git -C "$DEV" config user.email "$login@users.noreply.github.com"
+  setup_filter
+  filter_check || die "Bitte private Werte anpassen: sunton-dev privat"
+  c_ok "Git-Filter aktiv: lokal deine IPs/Passwort/E-Mail, auf GitHub neutrale Werte"
+  gen_docs
+  c_ok "$DEV ist bereit (Firmware v$(fw_ver))"
+
+  echo
+  echo "    Fotos für die Galerie:  $DEV/docs/bilder/   (sunton-dev bilder)"
+  if yes_no "Jetzt alles auf GitHub hochladen und v$(fw_ver) freigeben?"; then cmd_release; else
+    echo "    Später:  sunton-dev release"; fi
+}
+
+# =========================================================================== status
+cmd_status() {
+  echo "  GitHub:       https://github.com/$SLUG"
+  echo "  Entwicklung:  $DEV"
+  [ -f "$TOKEN_FILE" ] && export GH_TOKEN="$(head -1 "$TOKEN_FILE" | tr -d '[:space:]')"
+  printf '\n  %-28s %-12s %-12s\n' "Programm" "Entwicklung" "GitHub"
+  printf '  %-28s %-12s %-12s\n' "Sunton Photobook Firmware" "v$(fw_ver)" "v$(gh_ver)"
+  local n; n=$(find "$DEV/docs/bilder" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.gif' \) 2>/dev/null | wc -l)
+  echo "  Bilder in der Galerie: $n"
+  echo
+  [ -d "$DEV/.git" ] && git -C "$DEV" status --short | head -20
+}
+
+# =========================================================================== import
+cmd_import() {  # neue Firmware aus ZIP/tar.gz (Ordner Sunton_Nonblocking_Photobook + PC-Tools)
+  [ $# -ge 1 ] || die "sunton-dev import <ESP32_Slideshow_vX.zip>"
+  local f="$1" tmp sk pc old new
+  [ -f "$f" ] || die "Datei nicht gefunden: $f"
+  tmp=$(mktemp -d)
+  case "$f" in
+    *.zip) unzip -q "$f" -d "$tmp" || die "$f lässt sich nicht entpacken" ;;
+    *.tar.gz|*.tgz) tar xzf "$f" -C "$tmp" || die "$f lässt sich nicht entpacken" ;;
+    *) die "Nur .zip oder .tar.gz" ;;
+  esac
+  sk=$(dirname "$(find "$tmp" -name Sunton_Nonblocking_Photobook.ino | head -1)")
+  [ -f "$sk/Sunton_Nonblocking_Photobook.ino" ] || die "Kein Sunton_Nonblocking_Photobook.ino im Paket"
+  pc=$(find "$tmp" -type d -name PC-Tools | head -1)
+  old=$(fw_ver); new=$(fw_ver "$sk/Sunton_Nonblocking_Photobook.ino")
+  rm -rf "${DEV:?}/$SKETCH"; mkdir -p "$DEV/src"; cp -r "$sk" "$DEV/$SKETCH"
+  if [ -n "$pc" ]; then rm -rf "${DEV:?}/src/PC-Tools"; cp -r "$pc" "$DEV/src/PC-Tools"; chmod +x "$DEV"/src/PC-Tools/*.py "$DEV"/src/PC-Tools/*.sh 2>/dev/null; fi
+  rm -rf "$tmp"
+  c_ok "Firmware v${old:-–} → v$new übernommen nach $DEV/src"
+  [ -n "$pc" ] && c_ok "PC-Tools übernommen" || c_warn "keine PC-Tools im Paket – alte bleiben"
+  if ! grep -q "^## $new " "$DEV/CHANGELOG.md" 2>/dev/null; then
+    c_warn "CHANGELOG.md hat noch keinen Eintrag '## $new – …' (DE + EN) – wird bei release abgefragt"
+  fi
+  echo; echo "    Flashen + testen, dann:  sunton-dev release"
+}
+
+# =========================================================================== release
+changelog_entry() {  # Abschnitt der Version aus CHANGELOG.md (für Release-Text)
+  awk -v v="$1" '$0 ~ "^## "v" " {p=1; next} /^## / && p {exit} p' "$DEV/CHANGELOG.md"
+}
+
+cmd_release() {
+  [ -d "$DEV/.git" ] || die "Erst einrichten: sunton-dev setup"
+  ensure_token; ensure_repo_access
+  local v r; v=$(fw_ver); r=$(gh_ver)
+  [ -n "$v" ] || die "FW_VERSION nicht gefunden in $INO"
+
+  if ! grep -q "^## $v " "$DEV/CHANGELOG.md"; then
+    c_warn "CHANGELOG.md hat keinen Eintrag für v$v."
+    python3 - "$DEV/CHANGELOG.md" "$v" << 'PYEOF'
+import datetime, sys
+p, v = sys.argv[1:3]
+t = open(p, encoding="utf-8").read()
+head, sep, rest = t.partition("\n## ")
+entry = f"## {v} – {datetime.date.today():%Y-%m-%d}\n\n**🇬🇧**\n- …\n\n**🇩🇪**\n- …\n\n"
+open(p, "w", encoding="utf-8").write(head.rstrip() + "\n\n" + entry + ("## " + rest if sep else ""))
+PYEOF
+    yes_no "Jetzt Neuerungen (DE + EN) eintragen?" && "${EDITOR:-nano}" "$DEV/CHANGELOG.md"
+  fi
+  while changelog_entry "$v" | grep -q '^- …'; do
+    c_warn "In CHANGELOG.md stehen für v$v noch Platzhalter (- …)."
+    yes_no "Jetzt Neuerungen (DE + EN) eintragen?" || die "Ohne Neuerungen kein Release"
+    "${EDITOR:-nano}" "$DEV/CHANGELOG.md"
+  done
+  echo; echo "  Firmware v$v – Neuerungen:"; changelog_entry "$v" | sed 's/^/      /'
+
+  local do_rel=1
+  if [ -n "$r" ] && ver_le "$v" "$r"; then
+    c_ok "v$v ist schon als Release auf GitHub (v$r) – lade nur Dateien/README hoch"; do_rel=0
+  else
+    yes_no "Firmware v$v getestet und auf GitHub freigeben?" || { echo "    Nichts freigegeben."; return 0; }
+  fi
+
+  c_step "README (DE/EN), Galerie, Zähler, Buy Me a Coffee"
+  gen_docs
+
+  c_step "Datenschutz-Prüfung (was zu GitHub geht)"
+  filter_check || die "Bitte private Werte anpassen: sunton-dev privat"
+  stage_all
+  privacy_check || die "Bitte bereinigen."
+  c_ok "neutral für GitHub: IPs, OTA-Passwort, E-Mail – lokal unverändert"
+
+  c_step "Commit und Upload"
+  if ! git -C "$DEV" diff --cached --quiet; then
+    git -C "$DEV" commit -q -m "Sunton Photobook v$v" -m "$(changelog_entry "$v")"
+  fi
+  git -C "$DEV" rev-parse -q --verify HEAD >/dev/null || die "Nichts zu committen"
+  push_main
+  c_ok "hochgeladen: https://github.com/$SLUG"
+
+  if [ $do_rel = 1 ]; then
+    c_step "GitHub-Release v$v"
+    local stage name="Sunton_Photobook_v$v"; stage=$(mktemp -d)
+    # aus dem bereinigten Git-Stand (NICHT aus dem lokalen Ordner mit deinen Werten)
+    git -C "$DEV" -c "filter.$FILTER.smudge=cat" archive --format=zip --prefix="$name/" -o "$stage/$name.zip" HEAD \
+        src README.md README.de.md CHANGELOG.md || die "ZIP fehlgeschlagen"
+    local v2; while IFS= read -r v2; do
+      [ -n "$v2" ] && unzip -p "$stage/$name.zip" | grep -qF -- "$v2" && die "ZIP enthält private Daten ($v2) – abgebrochen"
+    done < <(python3 "$TOOLS/privat-filter.py" leaks)
+    gh release create "v$v" "$stage/$name.zip" -R "$SLUG" --target main \
+      --title "Sunton Photobook v$v" \
+      --notes "$(changelog_entry "$v")
+
+---
+**🇬🇧 Installation:** unzip \`$name.zip\`, open \`src/Sunton_Nonblocking_Photobook/Sunton_Nonblocking_Photobook.ino\` in the Arduino IDE – see [README](https://github.com/$SLUG#-installation-arduino-ide). Update over the air: web interface → OTA.
+**🇩🇪 Installation:** \`$name.zip\` entpacken, \`src/Sunton_Nonblocking_Photobook/Sunton_Nonblocking_Photobook.ino\` in der Arduino IDE öffnen – siehe [README](https://github.com/$SLUG/blob/main/README.de.md#-installation-arduino-ide). Update kabellos: Webinterface → OTA." \
+      || die "Release v$v fehlgeschlagen"
+    rm -rf "$stage"
+    c_ok "Release v$v veröffentlicht (mit $name.zip)"
+  fi
+  set_repo_meta
+  printf '\n\033[1;32m✔ Fertig.\033[0m  https://github.com/%s\n' "$SLUG"
+}
+
+# =========================================================================== neu
+cmd_neu() {  # altes Repo komplett ersetzen: lokale Historie auf EINEN Commit setzen + Force-Push
+  [ -d "$DEV/.git" ] || die "Erst einrichten: sunton-dev setup"
+  ensure_token; ensure_repo_access
+  c_warn "ACHTUNG: Auf GitHub werden ALLE alten Dateien und die komplette Historie von $SLUG ersetzt."
+  yes_no "Wirklich komplett neu anfangen?" || die "Abgebrochen"
+  gen_docs
+  filter_check || die "Bitte private Werte anpassen: sunton-dev privat"
+  git -C "$DEV" checkout -q --orphan neu-tmp
+  stage_all
+  privacy_check || { git -C "$DEV" checkout -q main 2>/dev/null; die "Bitte bereinigen."; }
+  git -C "$DEV" commit -q -m "Sunton Photobook v$(fw_ver) – Neustart des Repositorys" -m "$(changelog_entry "$(fw_ver)")"
+  git -C "$DEV" branch -D main -q 2>/dev/null || true
+  git -C "$DEV" branch -m main
+  gitc push -q --force -u origin main || die "git push --force fehlgeschlagen"
+  # alte Releases/Tags, die nicht zur aktuellen Version passen, entfernen
+  local tag
+  for tag in $(gh release list -R "$SLUG" --limit 100 --json tagName -q '.[].tagName' 2>/dev/null); do
+    [ "$tag" = "v$(fw_ver)" ] && continue
+    gh release delete "$tag" -R "$SLUG" --yes --cleanup-tag >/dev/null 2>&1 && c_ok "altes Release $tag gelöscht"
+  done
+  c_ok "GitHub enthält jetzt nur noch den neuen Stand (1 Commit)"
+  cmd_release
+}
+
+# =========================================================================== docs
+cmd_docs() {
+  [ -d "$DEV/.git" ] || die "Erst einrichten: sunton-dev setup"
+  ensure_token; ensure_repo_access
+  gitc pull -q --rebase origin main 2>/dev/null || true
+  gen_docs
+  setup_filter
+  git -C "$DEV" add -A README.md README.de.md docs .github
+  privacy_check || die "Bitte bereinigen."
+  if git -C "$DEV" diff --cached --quiet; then c_ok "README unverändert"; set_repo_meta; return 0; fi
+  echo "    Neue/geänderte Dateien:"; git -C "$DEV" diff --cached --name-only | sed 's/^/      /'
+  c_warn "Bilder bitte vorher ansehen: keine IP-Adressen, Namen oder privaten Fenster darauf!"
+  yes_no "Hochladen?" || { git -C "$DEV" reset -q; echo "    abgebrochen"; return 0; }
+  git -C "$DEV" commit -q -m "Docs: README und Bilder aktualisiert"
+  push_main
+  set_repo_meta
+  c_ok "README aktualisiert: https://github.com/$SLUG"
+}
+
+cmd_privat() {
+  [ -f "$PRIVATE_FILE" ] || die "$PRIVATE_FILE fehlt – erst: sunton-dev setup"
+  "${EDITOR:-nano}" "$PRIVATE_FILE"
+  filter_check && c_ok "private Werte ok – wirken beim nächsten sunton-dev release / docs"
+}
+
+cmd_bilder() {
+  mkdir -p "$DEV/docs/bilder"
+  echo "    $DEV/docs/bilder"
+  echo "    Bilder hineinlegen (Reihenfolge = Dateiname, z. B. 01_Vorderseite.jpg), dann:  sunton-dev docs"
+  xdg-open "$DEV/docs/bilder" >/dev/null 2>&1 &
+}
+
+# =========================================================================== stats
+cmd_stats() {
+  ensure_token
+  local views clones rel
+  views=$(gh api "repos/$SLUG/traffic/views" 2>/dev/null) || { c_warn "Traffic-API nicht erreichbar (Token-Recht 'Administration: read'?)"; return 0; }
+  clones=$(gh api "repos/$SLUG/traffic/clones" 2>/dev/null || echo '{}')
+  rel=$(gh api "repos/$SLUG/releases?per_page=100" 2>/dev/null || echo '[]')
+  VIEWS="$views" CLONES="$clones" REL="$rel" FILE="$TRAFFIC_FILE" python3 - <<'PY'
+import json, os
+f = os.environ["FILE"]
+try: h = json.load(open(f))
+except Exception: h = {"views": {}, "clones": {}}
+for key, env in (("views", "VIEWS"), ("clones", "CLONES")):
+    for d in json.loads(os.environ[env] or "{}").get(key, []):
+        day = d["timestamp"][:10]; old = h[key].get(day, {"count": 0, "uniques": 0})
+        h[key][day] = {"count": max(old["count"], d["count"]), "uniques": max(old["uniques"], d["uniques"])}
+tmp = f + ".tmp"; json.dump(h, open(tmp, "w"), indent=1, sort_keys=True); os.replace(tmp, f)
+tot = lambda k, f2: sum(v[f2] for v in h[k].values())
+days = sorted(h["views"]); since = days[0] if days else "–"
+print(f"\n    Aufrufe (offiziell, seit {since}):  {tot('views','count')}  (Besucher/Tag summiert: {tot('views','uniques')})")
+print(f"    git clone:                         {tot('clones','count')}")
+print("    Downloads:")
+for r in json.loads(os.environ["REL"] or "[]"):
+    print(f"      {r['tag_name']:<12} {sum(a.get('download_count', 0) for a in r.get('assets', []))}")
+PY
+}
+
+# =========================================================================== main
+case "${1:-status}" in
+  setup)   cmd_setup ;;
+  status)  cmd_status ;;
+  import)  shift; cmd_import "$@" ;;
+  release) cmd_release ;;
+  neu)     cmd_neu ;;
+  docs)    cmd_docs ;;
+  bilder)  cmd_bilder ;;
+  privat)  cmd_privat ;;
+  stats)   cmd_stats ;;
+  token)   FORCE_PROMPT=1; mv -f "$TOKEN_FILE" "$TOKEN_FILE.alt" 2>/dev/null; ensure_token && rm -f "$TOKEN_FILE.alt" ;;
+  *) sed -n '2,25p' "$0" ;;
+esac
